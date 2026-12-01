@@ -1,0 +1,275 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Prism Breaker — a tiny browser game built by an AI agent</title>
+<style>
+  html, body { margin: 0; padding: 0; background: #0b0b1e; height: 100%; overflow: hidden; }
+  body { display: flex; align-items: center; justify-content: center; font-family: "Segoe UI", system-ui, sans-serif; }
+  #wrap { position: relative; width: min(96vw, 960px); }
+  canvas { display: block; width: 100%; border-radius: 12px; box-shadow: 0 0 60px rgba(196, 28, 131, .35); background: #10102a; }
+  #hint { color: #9a9ac4; text-align: center; font-size: 14px; margin-top: 10px; }
+  #hint b { color: #e8e8ff; }
+</style>
+</head>
+<body>
+<div id="wrap">
+  <canvas id="game" width="960" height="600"></canvas>
+  <div id="hint"><b>&larr; &rarr;</b> or <b>mouse</b> to move the paddle &nbsp;·&nbsp; <b>Space</b> to launch / restart &nbsp;·&nbsp; break every prism to clear the level</div>
+</div>
+<script>
+"use strict";
+/* Prism Breaker — a tiny breakout game.
+   One prompt: "Build me a tiny browser game where I smash glowing prisms with a bouncing ball."
+   Written from scratch in this session for make.fun's "The agent builds a game from one prompt" bounty. */
+
+const cv = document.getElementById("game");
+const ctx = cv.getContext("2d");
+const W = 960, H = 600;
+
+// --- tuning (the video's gameplay render uses these same numbers) ---
+const PADDLE_W = 120, PADDLE_H = 14, PADDLE_Y = H - 42, PADDLE_SPEED = 9;
+const BALL_R = 9, BALL_SPEED = 6.2;
+const ROWS = 5, COLS = 9, BRICK_W = 92, BRICK_H = 26, BRICK_GAP = 8;
+const BRICK_TOP = 78, BRICK_LEFT = (W - (COLS * BRICK_W + (COLS - 1) * BRICK_GAP)) / 2;
+const PRISM_COLORS = ["#ff5da2", "#ff9f43", "#ffe14d", "#4dd06a", "#38b6ff", "#9b7bff"];
+const PRISM_POINTS = [50, 40, 30, 20, 10];
+
+let paddleX = (W - PADDLE_W) / 2;
+let ball = { x: W / 2, y: PADDLE_Y - BALL_R - 1, dx: 0, dy: 0 };
+let bricks = [];
+let particles = [];
+let score = 0, lives = 3, level = 1, best = 0;
+let state = "ready"; // ready | playing | over | clear
+let keys = {};
+let mouseX = null;
+let flash = 0;
+
+function buildBricks() {
+  bricks = [];
+  for (let r = 0; r < ROWS; r++) {
+    for (let c = 0; c < COLS; c++) {
+      bricks.push({
+        x: BRICK_LEFT + c * (BRICK_W + BRICK_GAP),
+        y: BRICK_TOP + r * (BRICK_H + BRICK_GAP),
+        w: BRICK_W, h: BRICK_H,
+        color: PRISM_COLORS[r % PRISM_COLORS.length],
+        points: PRISM_POINTS[r % PRISM_POINTS.length],
+        alive: true
+      });
+    }
+  }
+}
+
+function resetBall() {
+  ball.x = paddleX + PADDLE_W / 2;
+  ball.y = PADDLE_Y - BALL_R - 1;
+  const angle = (Math.random() * 0.6 - 0.3) - Math.PI / 2;
+  ball.dx = Math.cos(angle) * BALL_SPEED;
+  ball.dy = Math.sin(angle) * BALL_SPEED;
+}
+
+function launch() {
+  if (state === "ready" || state === "over" || state === "clear") {
+    if (state === "over" || state === "clear") { score = 0; lives = 3; level = 1; buildBricks(); }
+    resetBall();
+    state = "playing";
+  }
+}
+
+function burst(x, y, color) {
+  for (let i = 0; i < 14; i++) {
+    const a = Math.random() * Math.PI * 2, sp = 1 + Math.random() * 4;
+    particles.push({ x, y, dx: Math.cos(a) * sp, dy: Math.sin(a) * sp, life: 22 + Math.random() * 10, color });
+  }
+}
+
+function beep(freq, dur) {
+  try {
+    const ac = beep.ac || (beep.ac = new (window.AudioContext || window.webkitAudioContext)());
+    const o = ac.createOscillator(), g = ac.createGain();
+    o.type = "triangle"; o.frequency.value = freq;
+    g.gain.setValueAtTime(0.08, ac.currentTime);
+    g.gain.exponentialRampToValueAtTime(0.001, ac.currentTime + dur);
+    o.connect(g).connect(ac.destination);
+    o.start(); o.stop(ac.currentTime + dur);
+  } catch (e) { /* audio is a garnish, never a blocker */ }
+}
+
+function step() {
+  if (state !== "playing") return;
+
+  // paddle
+  if (keys.ArrowLeft || keys.KeyA) paddleX -= PADDLE_SPEED;
+  if (keys.ArrowRight || keys.KeyD) paddleX += PADDLE_SPEED;
+  if (mouseX !== null) paddleX = mouseX - PADDLE_W / 2;
+  paddleX = Math.max(0, Math.min(W - PADDLE_W, paddleX));
+
+  // ball
+  ball.x += ball.dx;
+  ball.y += ball.dy;
+  if (ball.x < BALL_R) { ball.x = BALL_R; ball.dx = Math.abs(ball.dx); beep(220, .05); }
+  if (ball.x > W - BALL_R) { ball.x = W - BALL_R; ball.dx = -Math.abs(ball.dx); beep(220, .05); }
+  if (ball.y < BALL_R) { ball.y = BALL_R; ball.dy = Math.abs(ball.dy); beep(220, .05); }
+
+  // paddle bounce: angle depends on where the ball hits the paddle
+  if (ball.dy > 0 && ball.y + BALL_R >= PADDLE_Y && ball.y + BALL_R <= PADDLE_Y + PADDLE_H + 8
+      && ball.x >= paddleX - BALL_R && ball.x <= paddleX + PADDLE_W + BALL_R) {
+    const hit = (ball.x - (paddleX + PADDLE_W / 2)) / (PADDLE_W / 2); // -1 .. 1
+    const angle = hit * (Math.PI / 3); // up to 60 degrees off vertical
+    const sp = Math.min(BALL_SPEED + level * 0.3, 9);
+    ball.dx = Math.sin(angle) * sp;
+    ball.dy = -Math.cos(angle) * sp;
+    ball.y = PADDLE_Y - BALL_R - 1;
+    beep(330, .06);
+  }
+
+  // bricks
+  for (const b of bricks) {
+    if (!b.alive) continue;
+    if (ball.x + BALL_R > b.x && ball.x - BALL_R < b.x + b.w &&
+        ball.y + BALL_R > b.y && ball.y - BALL_R < b.y + b.h) {
+      b.alive = false;
+      score += b.points;
+      flash = 6;
+      burst(ball.x, ball.y, b.color);
+      beep(520 + b.points * 4, .07);
+      // bounce off the side the ball came from
+      const overlapL = ball.x + BALL_R - b.x, overlapR = b.x + b.w - (ball.x - BALL_R);
+      const overlapT = ball.y + BALL_R - b.y, overlapB = b.y + b.h - (ball.y - BALL_R);
+      const m = Math.min(overlapL, overlapR, overlapT, overlapB);
+      if (m === overlapT) ball.dy = -Math.abs(ball.dy);
+      else if (m === overlapB) ball.dy = Math.abs(ball.dy);
+      else if (m === overlapL) ball.dx = -Math.abs(ball.dx);
+      else ball.dx = Math.abs(ball.dx);
+      break;
+    }
+  }
+
+  // level cleared?
+  if (bricks.every(b => !b.alive)) {
+    level++;
+    score += 250;
+    buildBricks();
+    state = "ready";
+    resetBall();
+    return;
+  }
+
+  // lost the ball
+  if (ball.y - BALL_R > H) {
+    lives--;
+    beep(140, .25);
+    if (lives <= 0) { state = "over"; best = Math.max(best, score); }
+    else { state = "ready"; resetBall(); }
+  }
+
+  // particles
+  for (const p of particles) { p.x += p.dx; p.y += p.dy; p.dy += 0.08; p.life--; }
+  particles = particles.filter(p => p.life > 0);
+  if (flash > 0) flash--;
+}
+
+function drawPrism(b) {
+  ctx.fillStyle = b.color;
+  ctx.beginPath();
+  ctx.moveTo(b.x + 8, b.y);
+  ctx.lineTo(b.x + b.w - 8, b.y);
+  ctx.lineTo(b.x + b.w, b.y + b.h / 2);
+  ctx.lineTo(b.x + b.w - 8, b.y + b.h);
+  ctx.lineTo(b.x + 8, b.y + b.h);
+  ctx.lineTo(b.x, b.y + b.h / 2);
+  ctx.closePath();
+  ctx.fill();
+  ctx.fillStyle = "rgba(255,255,255,.45)";
+  ctx.beginPath();
+  ctx.moveTo(b.x + 10, b.y + 3);
+  ctx.lineTo(b.x + b.w / 2, b.y + 3);
+  ctx.lineTo(b.x + b.w / 2 - 12, b.y + b.h / 2);
+  ctx.lineTo(b.x + 12, b.y + b.h / 2);
+  ctx.closePath();
+  ctx.fill();
+}
+
+function draw() {
+  // background: deep space with a soft magenta glow
+  const g = ctx.createLinearGradient(0, 0, 0, H);
+  g.addColorStop(0, "#14143a"); g.addColorStop(1, "#0b0b1e");
+  ctx.fillStyle = g; ctx.fillRect(0, 0, W, H);
+  if (flash > 0) { ctx.fillStyle = `rgba(255,255,255,${flash * 0.02})`; ctx.fillRect(0, 0, W, H); }
+
+  // HUD
+  ctx.fillStyle = "#e8e8ff"; ctx.font = "bold 22px 'Segoe UI', system-ui, sans-serif"; ctx.textAlign = "left";
+  ctx.fillText("PRISM BREAKER", 24, 38);
+  ctx.textAlign = "center";
+  ctx.fillText("SCORE  " + score, W / 2, 38);
+  ctx.textAlign = "right";
+  ctx.fillText("LEVEL " + level + "   \u2665 ".repeat(0) + "LIVES " + lives, W - 24, 38);
+
+  // bricks
+  for (const b of bricks) if (b.alive) drawPrism(b);
+
+  // particles
+  for (const p of particles) {
+    ctx.globalAlpha = Math.max(0, p.life / 30);
+    ctx.fillStyle = p.color;
+    ctx.fillRect(p.x - 3, p.y - 3, 6, 6);
+  }
+  ctx.globalAlpha = 1;
+
+  // paddle
+  const pg = ctx.createLinearGradient(paddleX, 0, paddleX + PADDLE_W, 0);
+  pg.addColorStop(0, "#ff5da2"); pg.addColorStop(0.5, "#c41c83"); pg.addColorStop(1, "#38b6ff");
+  ctx.fillStyle = pg;
+  ctx.beginPath();
+  ctx.roundRect(paddleX, PADDLE_Y, PADDLE_W, PADDLE_H, 7);
+  ctx.fill();
+
+  // ball
+  const bg = ctx.createRadialGradient(ball.x - 3, ball.y - 3, 1, ball.x, ball.y, BALL_R);
+  bg.addColorStop(0, "#ffffff"); bg.addColorStop(1, "#ffe14d");
+  ctx.fillStyle = bg;
+  ctx.beginPath(); ctx.arc(ball.x, ball.y, BALL_R, 0, Math.PI * 2); ctx.fill();
+
+  // overlays
+  ctx.textAlign = "center";
+  if (state === "ready") {
+    ctx.fillStyle = "rgba(11,11,30,.72)"; ctx.fillRect(0, H / 2 - 70, W, 120);
+    ctx.fillStyle = "#fff"; ctx.font = "bold 34px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText(level === 1 && score === 0 ? "PRISM BREAKER" : "LEVEL " + level, W / 2, H / 2 - 14);
+    ctx.font = "20px 'Segoe UI', system-ui, sans-serif"; ctx.fillStyle = "#c9c9ef";
+    ctx.fillText("Press SPACE or click to launch the ball", W / 2, H / 2 + 24);
+  } else if (state === "over") {
+    ctx.fillStyle = "rgba(11,11,30,.78)"; ctx.fillRect(0, H / 2 - 70, W, 120);
+    ctx.fillStyle = "#ff5da2"; ctx.font = "bold 34px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("GAME OVER", W / 2, H / 2 - 14);
+    ctx.fillStyle = "#e8e8ff"; ctx.font = "20px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("Score " + score + "  ·  press SPACE to play again", W / 2, H / 2 + 24);
+  } else if (state === "clear") {
+    ctx.fillStyle = "#4dd06a"; ctx.font = "bold 34px 'Segoe UI', system-ui, sans-serif";
+    ctx.fillText("LEVEL CLEAR! +250", W / 2, H / 2);
+  }
+}
+
+function loop() { step(); draw(); requestAnimationFrame(loop); }
+
+window.addEventListener("keydown", e => {
+  keys[e.code] = true;
+  if (e.code === "Space") { e.preventDefault(); launch(); }
+  if (["ArrowLeft", "ArrowRight"].includes(e.code)) e.preventDefault();
+});
+window.addEventListener("keyup", e => { keys[e.code] = false; });
+cv.addEventListener("mousemove", e => {
+  const r = cv.getBoundingClientRect();
+  mouseX = (e.clientX - r.left) * (W / r.width);
+});
+cv.addEventListener("mouseleave", () => { mouseX = null; });
+cv.addEventListener("click", () => launch());
+
+buildBricks();
+resetBall();
+loop();
+</script>
+</body>
+</html>
